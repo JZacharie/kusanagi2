@@ -1,0 +1,238 @@
+// Copyright 2026 JZacharie
+// SPDX-License-Identifier: Apache-2.0
+//
+// Kusanagi2 (SBX) — Supervision et planification d'auto-remédiation Kubernetes
+// écrit en Rattle (dialecte Rust).
+//
+// Objectif : prouver formellement (via AnTT) les invariants critiques de
+// classification de santé et de planification de remédiation non destructive,
+// tout en produisant un binaire statique x86-64 Linux sans glibc.
+
+#![dialect(Rust)]
+
+use std::fmt;
+
+/// Seuil maximal de redémarrages automatiques autorisés par cycle.
+const MAX_RESTARTS_BEFORE_ESCALATE: u32 = 5;
+
+/// État de santé d'une application ArgoCD / workload Kubernetes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthState {
+    Healthy,
+    Progressing,
+    Degraded,
+    Missing,
+    Unknown,
+}
+
+impl fmt::Display for HealthState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HealthState::Healthy => write!(f, "Healthy"),
+            HealthState::Progressing => write!(f, "Progressing"),
+            HealthState::Degraded => write!(f, "Degraded"),
+            HealthState::Missing => write!(f, "Missing"),
+            HealthState::Unknown => write!(f, "Unknown"),
+        }
+    }
+}
+
+/// Action de remédiation proposée par le moteur de décision.
+/// Invariant (cf. specs/kusanagi2.antt) : aucune action destructive de données
+/// (pas de suppression de PVC ni de namespace).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemediationAction {
+    NoOp,
+    WaitForRollout { reason: String },
+    RolloutRestart { namespace: String, workload: String },
+    ClearStaleVolumeAttachment { pvc: String },
+    EscalateToHuman { reason: String },
+}
+
+impl fmt::Display for RemediationAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RemediationAction::NoOp => write!(f, "no-op"),
+            RemediationAction::WaitForRollout { reason } => write!(f, "wait ({reason})"),
+            RemediationAction::RolloutRestart { namespace, workload } => {
+                write!(f, "rollout restart {namespace}/{workload}")
+            }
+            RemediationAction::ClearStaleVolumeAttachment { pvc } => {
+                write!(f, "clear stale volume attachment for pvc/{pvc}")
+            }
+            RemediationAction::EscalateToHuman { reason } => write!(f, "escalate ({reason})"),
+        }
+    }
+}
+
+/// Observation d'une application sur le cluster jo3.
+struct AppObservation {
+    name: String,
+    namespace: String,
+    health: HealthState,
+    restarts: u32,
+    synced: bool,
+    stale_volume_attachment: bool,
+    glibc_mismatch: bool,
+    empty_config_file: bool,
+    insufficient_node_memory: bool,
+}
+
+/// Résumé global d'un instantané cluster.
+#[derive(Default)]
+struct ClusterSummary {
+    total: usize,
+    healthy: usize,
+    progressing: usize,
+    degraded: usize,
+    missing: usize,
+    unknown: usize,
+}
+
+impl ClusterSummary {
+    /// Invariant : total == healthy + progressing + degraded + missing + unknown.
+    fn record(&mut self, state: HealthState) {
+        self.total += 1;
+        match state {
+            HealthState::Healthy => self.healthy += 1,
+            HealthState::Progressing => self.progressing += 1,
+            HealthState::Degraded => self.degraded += 1,
+            HealthState::Missing => self.missing += 1,
+            HealthState::Unknown => self.unknown += 1,
+        }
+    }
+
+    fn is_consistent(&self) -> bool {
+        self.total == self.healthy + self.progressing + self.degraded + self.missing + self.unknown
+    }
+}
+
+/// Moteur de décision d'auto-remédiation (pur et déterministe).
+///
+/// Contrats cibles (AnTT — voir `specs/kusanagi2.antt`) :
+/// - `ensures`: si `obs.health == Healthy && obs.synced`, le résultat est `NoOp`.
+/// - `ensures`: si `obs.restarts > MAX_RESTARTS_BEFORE_ESCALATE` et qu'une cause
+///   externe est détectée (`glibc_mismatch` ou `insufficient_node_memory`),
+///   l'action est toujours `EscalateToHuman` (jamais de boucle infinie de restart).
+fn plan_remediation(obs: &AppObservation) -> RemediationAction {
+    if obs.health == HealthState::Healthy && obs.synced {
+        return RemediationAction::NoOp;
+    }
+
+    if obs.glibc_mismatch {
+        return RemediationAction::EscalateToHuman {
+            reason: "image base glibc incompatible: rebuild container image".to_string(),
+        };
+    }
+
+    if obs.insufficient_node_memory {
+        return RemediationAction::EscalateToHuman {
+            reason: "insufficient node memory for pinned local-path PV".to_string(),
+        };
+    }
+
+    if obs.stale_volume_attachment {
+        return RemediationAction::ClearStaleVolumeAttachment {
+            pvc: format!("{}-config", obs.name),
+        };
+    }
+
+    if obs.empty_config_file {
+        return RemediationAction::EscalateToHuman {
+            reason: "empty/corrupted config file on PVC: restore from backup/sample".to_string(),
+        };
+    }
+
+    if obs.restarts >= MAX_RESTARTS_BEFORE_ESCALATE {
+        return RemediationAction::EscalateToHuman {
+            reason: format!("restart threshold reached ({}/{MAX_RESTARTS_BEFORE_ESCALATE})", obs.restarts),
+        };
+    }
+
+    if obs.health == HealthState::Progressing {
+        return RemediationAction::WaitForRollout {
+            reason: "rollout in progress".to_string(),
+        };
+    }
+
+    RemediationAction::RolloutRestart {
+        namespace: obs.namespace.clone(),
+        workload: obs.name.clone(),
+    }
+}
+
+fn demo_snapshot() -> Vec<AppObservation> {
+    vec![
+        AppObservation {
+            name: "freshrss".to_string(),
+            namespace: "geek-cookbook".to_string(),
+            health: HealthState::Healthy,
+            restarts: 0,
+            synced: true,
+            stale_volume_attachment: false,
+            glibc_mismatch: false,
+            empty_config_file: false,
+            insufficient_node_memory: false,
+        },
+        AppObservation {
+            name: "kusanagi".to_string(),
+            namespace: "kusanagi".to_string(),
+            health: HealthState::Healthy,
+            restarts: 0,
+            synced: true,
+            stale_volume_attachment: false,
+            glibc_mismatch: false,
+            empty_config_file: false,
+            insufficient_node_memory: false,
+        },
+        AppObservation {
+            name: "meilisearch".to_string(),
+            namespace: "meilisearch".to_string(),
+            health: HealthState::Healthy,
+            restarts: 0,
+            synced: true,
+            stale_volume_attachment: false,
+            glibc_mismatch: false,
+            empty_config_file: false,
+            insufficient_node_memory: false,
+        },
+        AppObservation {
+            name: "example-glibc-app".to_string(),
+            namespace: "kusanagi2-sbx".to_string(),
+            health: HealthState::Degraded,
+            restarts: 12,
+            synced: true,
+            stale_volume_attachment: false,
+            glibc_mismatch: true,
+            empty_config_file: false,
+            insufficient_node_memory: false,
+        },
+    ]
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("kusanagi2-sbx (Rattle research preview — static x86-64 Linux, no glibc)");
+    let observations = demo_snapshot();
+    let mut summary = ClusterSummary::default();
+
+    for obs in &observations {
+        summary.record(obs.health);
+        let action = plan_remediation(obs);
+        println!(
+            "- {}/{} [{} | synced={}] -> {}",
+            obs.namespace, obs.name, obs.health, obs.synced, action
+        );
+    }
+
+    println!(
+        "summary: total={} healthy={} progressing={} degraded={} missing={} unknown={} consistent={}",
+        summary.total,
+        summary.healthy,
+        summary.progressing,
+        summary.degraded,
+        summary.missing,
+        summary.unknown,
+        summary.is_consistent()
+    );
+    Ok(())
+}

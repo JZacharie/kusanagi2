@@ -1,0 +1,8 @@
+bazel-*
+build/
+target/
+*.rti
+*.o
+.env
+.env.*
+!.env.example

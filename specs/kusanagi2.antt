@@ -1,0 +1,23 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Spécifications formelles cibles pour Kusanagi2 (AnTT)
+--
+-- Ces propriétés seront rattachées aux fonctions de `src/main.rt` via
+-- `requires` / `ensures` une fois la migration du dialecte Rust vers le
+-- mode vérifié Rattle complète.
+
+-- Invariant 1 : Conservation des comptes dans ClusterSummary
+-- Pour toute séquence d'appels à `ClusterSummary::record`:
+--   total = healthy + progressing + degraded + missing + unknown
+
+-- Invariant 2 : Idempotence sur état sain
+-- Si `obs.health == Healthy` et `obs.synced == true`, alors:
+--   plan_remediation(obs) == RemediationAction::NoOp
+
+-- Invariant 3 : Pas de boucle infinie de redémarrage
+-- Si `obs.restarts >= MAX_RESTARTS_BEFORE_ESCALATE` ou si
+-- `obs.glibc_mismatch == true` ou si `obs.insufficient_node_memory == true`, alors:
+--   plan_remediation(obs) == RemediationAction::EscalateToHuman(_)
+
+-- Invariant 4 : Non-destructivité
+-- Aucune variante de `RemediationAction` n'autorise la suppression d'un PVC,
+-- d'un PV, d'un Secret ou d'un Namespace.

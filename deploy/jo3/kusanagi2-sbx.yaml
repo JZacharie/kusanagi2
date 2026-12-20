@@ -1,0 +1,51 @@
+# Manifest de déploiement sandbox pour jo3 (à activer une fois l'image
+# ghcr.io/jzacharie/kusanagi2 publiée par le builder Rattle).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kusanagi2-sbx
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kusanagi2-sbx
+  namespace: kusanagi2-sbx
+  labels:
+    app.kubernetes.io/name: kusanagi2
+    app.kubernetes.io/instance: kusanagi2-sbx
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kusanagi2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kusanagi2
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: kusanagi2
+        image: ghcr.io/jzacharie/kusanagi2:latest
+        imagePullPolicy: Always
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",  # Adapter vers votre clone local de anthropics/rattle
+)
